@@ -13,7 +13,9 @@
 <link rel="icon" href="icon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="icon-180.png">
 <link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+Arabic:wght@400;500;600;700&display=swap" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+Arabic:wght@400;500;600;700&display=swap" rel="stylesheet" media="print" onload="this.media='all'">
+<link rel="preload" href="vendor/face-api.js" as="script">
+<link rel="preload" href="model/ssd_mobilenetv1_model.bin" as="fetch" crossorigin>
 <style>
   :root{
     --bg:#0b0d12;--bg2:#10131a;--card:#151922;--card2:#1b202b;--line:rgba(255,255,255,.08);
@@ -196,9 +198,6 @@
   </div>
 </div>
 
-<script src="vendor/face-api.js"></script>
-<script src="vendor/smartcrop.js"></script>
-<script src="vendor/jszip.min.js"></script>
 <script>
 "use strict";
 const $ = s => document.querySelector(s);
@@ -210,8 +209,10 @@ const MAX_OUT_PIXELS = 16_000_000; // iOS canvas limit safety
 
 // ---------- AI model ----------
 let personDet = null;
+function loadScript(src){ return new Promise((ok,no)=>{ const e=document.createElement('script'); e.src=src; e.onload=ok; e.onerror=()=>no(new Error('load '+src)); document.head.appendChild(e); }); }
 (async () => {
   const faceP = (async () => {
+    await Promise.all([loadScript('vendor/face-api.js'), loadScript('vendor/smartcrop.js').catch(()=>{})]);
     await faceapi.tf.setBackend('webgl').catch(()=>{});
     await faceapi.tf.ready();
     await faceapi.nets.ssdMobilenetv1.loadFromUri('model');
@@ -223,15 +224,20 @@ let personDet = null;
       runningMode:'IMAGE', scoreThreshold:0.3, maxResults:60, categoryAllowlist:['person']});
     personDet = await mk('GPU').catch(() => mk('CPU'));
   })();
-  const [f, pr] = await Promise.allSettled([faceP, personP]);
+  personP.catch(e => console.error('persons', e)).then(setChip);
+  // start as soon as faces are ready; give the person model a short head start, it joins whenever it finishes
+  const [f] = await Promise.allSettled([faceP, Promise.race([personP.catch(()=>{}), new Promise(r=>setTimeout(r,15000))])]);
   if (f.status==='rejected') console.error('faces', f.reason);
-  if (pr.status==='rejected') console.error('persons', pr.reason);
   aiReady = f.status==='fulfilled'; aiFailed = !aiReady;
+  setChip(); pump();
+})();
+function setChip(){
+  if (!aiReady && !aiFailed) return;
   const parts = [aiReady?'كشف الوجوه':null, personDet?'كشف الأشخاص':null].filter(Boolean);
   const chip=$('#aiState'); chip.classList.add(parts.length?'ok':'bad'); chip.title = parts.join(' + ');
   chip.querySelector('span').textContent = parts.length ? 'الذكاء الاصطناعي جاهز' : 'وضع القص البسيط';
-  pump();
-})();
+  updateStat();
+}
 function noteText(){return 'اضغط على أي صورة لتعديل القص يدوياً إذا احتجت.';}
 
 // ---------- input ----------
@@ -240,6 +246,7 @@ $('#file').addEventListener('change', e => { addFiles(e.target.files); e.target.
 ['dragenter','dragover'].forEach(t=>drop.addEventListener(t,e=>{e.preventDefault();drop.classList.add('over')}));
 ['dragleave','drop'].forEach(t=>drop.addEventListener(t,e=>{e.preventDefault();drop.classList.remove('over')}));
 drop.addEventListener('drop', e => addFiles(e.dataTransfer.files));
+if ($('#file').files.length) { addFiles($('#file').files); $('#file').value=''; }   // picked before the page finished loading
 
 function addFiles(list){
   const files = [...list].filter(f => f.type.startsWith('image/') || /\.(jpe?g|png|webp|heic|heif|bmp|gif)$/i.test(f.name));
@@ -496,6 +503,7 @@ $('#zipAll').onclick = async () => {
   const parts = Math.ceil(r.length/ZIP_BATCH);
   setBusy(true,'تجهيز ملف ZIP…');
   try{
+    if (!window.JSZip) await loadScript('vendor/jszip.min.js');
     for (let p=0;p<parts;p++){
       const zip = new JSZip(), slice = r.slice(p*ZIP_BATCH,(p+1)*ZIP_BATCH), used=new Set();
       for (let i=0;i<slice.length;i++){
@@ -519,6 +527,9 @@ function updateStat(){
   const r=ready().length, tot=items.length, bad=items.filter(i=>i.status==='err').length, done=r+bad;
   const pct = tot ? Math.round(done/tot*100) : 0;
   $('#ring').style.setProperty('--p', pct); $('#ringTx').textContent = pct+'%';
+  const loading = !aiReady && !aiFailed;
+  if (tot && !$('#prog').offsetParent) $('#stat2').textContent = loading ? 'أول مرة فقط — يبدأ القص تلقائياً بعد قليل' : 'اضغط على أي صورة لتعديل القص يدوياً';
+  if (loading && tot) { $('#stat').textContent = 'جاري تجهيز الذكاء الاصطناعي…'; return; }
   $('#stat').textContent = done<tot ? `جاري القص… ${done} من ${tot}` : `${r} صورة جاهزة للطباعة` + (bad?` · ${bad} تعذّرت`:'');
   $('#shareLbl').textContent = r<=SHARE_BATCH ? 'مشاركة الكل'
      : (shareCursor>=r ? 'مشاركة من البداية' : `مشاركة ${shareCursor+1}–${Math.min(r,shareCursor+SHARE_BATCH)} من ${r}`);
