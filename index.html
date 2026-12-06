@@ -12,8 +12,7 @@
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="icon" href="icon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="icon-180.png">
-<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+Arabic:wght@400;500;600;700&display=swap" rel="stylesheet" media="print" onload="this.media='all'">
+<link href="fonts/fonts.css" rel="stylesheet">
 <link rel="modulepreload" href="vendor/mp/vision_bundle.mjs">
 <link rel="preload" href="vendor/mp/wasm/vision_wasm_internal.wasm" as="fetch" crossorigin>
 <link rel="preload" href="model/efficientdet_lite0.tflite" as="fetch" crossorigin>
@@ -142,6 +141,7 @@
   .sh-btns .btn{height:auto;min-height:56px;padding:10px 14px;flex-direction:column;gap:2px;width:100%}
   .sh-btns .btn small{font-size:11.5px;font-weight:500;opacity:.8}
   .sh-x{background:transparent!important;border:0!important;color:var(--mut)}
+  .app-only{display:none!important} body.native .app-only{display:block!important} body.native .web-only{display:none!important}
   .toast{position:fixed;left:50%;bottom:calc(92px + var(--sb));transform:translateX(-50%);background:#222833;border:1px solid var(--line);padding:10px 16px;border-radius:12px;font-size:14px;z-index:40;box-shadow:0 10px 30px rgba(0,0,0,.5)}
   @media(max-width:380px){.feat small{display:none}.chip span{display:none}}
 </style>
@@ -170,7 +170,8 @@
       <input id="file" type="file" accept="image/*" multiple hidden>
       <div class="frames"><span class="f1"></span><span class="f2"></span><span class="f3"><svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="#03241a" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 2v14a2 2 0 0 0 2 2h14"/><path d="M18 22V8a2 2 0 0 0-2-2H2"/></svg></span></div>
       <b>اختر الصور من جهازك</b>
-      <small>أو اسحبها هنا — بدون حد للعدد، حتى 2000 صورة</small>
+      <small class="web-only">أو اسحبها هنا — بدون حد للعدد، حتى 2000 صورة</small>
+      <small class="app-only">بدون حد للعدد — أو من الاستوديو: حدّد الصور ← مشاركة ← «قصّ 3:2»</small>
       <span class="cta"><svg width="18" height="18"><use href="#i-img"/></svg> اختيار الصور</span>
     </label>
     <div class="feats">
@@ -215,6 +216,10 @@ const $ = s => document.querySelector(s);
 const items = [];          // {id,file,W,H,crop,faces,orient,thumb,status,el}
 let queue = [], running = false, aiReady = false, aiFailed = false;
 let shareCursor = 0;
+// running inside the Android app (Capacitor serves the page from https://localhost)
+const NATIVE = location.origin === 'https://localhost' && /Android/i.test(navigator.userAgent);
+let PT = null, AppP = null;                 // native plugins (app only)
+if (NATIVE) document.body.classList.add('native');
 const IS_ANDROID = /Android/i.test(navigator.userAgent), IS_MOBILE = IS_ANDROID || /iPhone|iPad|iPod/i.test(navigator.userAgent) || (navigator.maxTouchPoints>1 && /Mac/.test(navigator.platform));
 // Chrome/Samsung Internet on Android allow max 10 files and 50 MB per share (browser rule); iPhone has no fixed limit (memory only)
 const SHARE_MAX_FILES = IS_ANDROID ? 10 : 60, SHARE_MAX_BYTES = IS_ANDROID ? 46e6 : 600e6;
@@ -241,6 +246,40 @@ function loadScript(src){ return new Promise((ok,no)=>{ const e=document.createE
   aiReady = !!(faceDet || personDet); aiFailed = !aiReady;
   setChip(); pump();
 })();
+if (NATIVE) (async () => {
+  try{
+    await loadScript('capacitor.js'); await loadScript('capacitor-app.js');
+    PT = capacitorExports.registerPlugin('PrintTools'); AppP = capacitorApp.App;
+    AppP.addListener('backButton', () => {
+      if (ed) return closeEd();
+      const sh = document.querySelector('.sheet .sh-x'); if (sh) return sh.click();
+      AppP.minimizeApp();
+    });
+    PT.addListener('sharedImages', importShared);
+    importShared();
+  }catch(e){ console.error('native init', e); }
+})();
+// photos shared into the app from the gallery: read them lazily (no copy) through the app's local server
+async function importShared(){
+  try{
+    const {images} = await PT.getSharedImages();
+    if (!images || !images.length) return;
+    const conv = u => (window.Capacitor && Capacitor.convertFileSrc) ? Capacitor.convertFileSrc(u) : capacitorExports.Capacitor.convertFileSrc(u);
+    addFiles(images.map(m => ({name:m.name, type:m.type || 'image/jpeg', url:conv(m.uri), lazy:true})));
+    toast(`تم استلام ${images.length} صورة`);
+  }catch(e){ console.error('shared', e); }
+}
+// keep the screen on while cropping (a sleeping screen pauses the page)
+let wakeLock = null;
+async function stayAwake(on){
+  try{
+    if (PT) return PT.keepAwake({on});
+    if (on && navigator.wakeLock && !wakeLock){ wakeLock = await navigator.wakeLock.request('screen'); wakeLock.addEventListener('release',()=>wakeLock=null); }
+    if (!on && wakeLock){ await wakeLock.release(); wakeLock = null; }
+  }catch(e){}
+}
+document.addEventListener('visibilitychange', () => { if (document.visibilityState==='visible' && running) stayAwake(true); });
+
 function setChip(){
   if (!aiReady && !aiFailed) return;
   const parts = [faceDet?'كشف الوجوه':null, personDet?'كشف الأشخاص':null].filter(Boolean);
@@ -259,14 +298,14 @@ drop.addEventListener('drop', e => addFiles(e.dataTransfer.files));
 if ($('#file').files.length) { addFiles($('#file').files); $('#file').value=''; }   // picked before the page finished loading
 
 function addFiles(list){
-  const files = [...list].filter(f => f.type.startsWith('image/') || /\.(jpe?g|png|webp|heic|heif|bmp|gif)$/i.test(f.name));
+  const files = [...list].filter(f => (f.type||'').startsWith('image/') || /\.(jpe?g|png|webp|heic|heif|bmp|gif)$/i.test(f.name||''));
   if (!files.length) return;
   document.body.classList.add('has');
   const frag = document.createDocumentFragment();
   for (const file of files){
     const it = {id: items.length, file, status:'wait'};
     it.el = document.createElement('div'); it.el.className='it';
-    it.el.innerHTML = `<div class="ph"><span class="wait"></span></div><div class="meta"></div><div class="acts"><button class="sh"><svg width="15" height="15"><use href="#i-share"/></svg>مشاركة</button><button class="dl"><svg width="15" height="15"><use href="#i-down"/></svg>تحميل</button></div>`;
+    it.el.innerHTML = `<div class="ph"><span class="wait"></span></div><div class="meta"></div><div class="acts"><button class="sh"><svg width="15" height="15"><use href="#i-share"/></svg>مشاركة</button><button class="dl"><svg width="15" height="15"><use href="#i-down"/></svg>${NATIVE?'حفظ':'تحميل'}</button></div>`;
     it.el.querySelector('.meta').textContent = file.name;
     it.el.querySelector('.ph').onclick = () => openEditor(it);
     it.el.querySelector('.sh').onclick = () => shareItems([it]);
@@ -280,7 +319,7 @@ function addFiles(list){
 // ---------- processing ----------
 async function pump(){
   if (running || (!aiReady && !aiFailed)) return;
-  running = true;
+  running = true; stayAwake(true);
   while (queue.length){
     const it = queue.shift();
     if (it.status === 'gone') continue;
@@ -290,13 +329,19 @@ async function pump(){
     updateStat();
     await new Promise(r=>setTimeout(r,0));
   }
-  running = false; updateStat();
+  running = false; stayAwake(false); updateStat();
 }
 
+async function getBlob(file){
+  if (file instanceof Blob) return file;
+  const r = await fetch(file.url); if (!r.ok) throw new Error('read '+r.status);
+  return await r.blob();
+}
 async function decode(file){
-  try { return await createImageBitmap(file, {imageOrientation:'from-image'}); }
+  const blob = await getBlob(file);
+  try { return await createImageBitmap(blob, {imageOrientation:'from-image'}); }
   catch { // fallback through <img>
-    const url = URL.createObjectURL(file);
+    const url = URL.createObjectURL(blob);
     try { const img = new Image(); img.src = url; await img.decode(); return await createImageBitmap(img); }
     finally { URL.revokeObjectURL(url); }
   }
@@ -467,7 +512,40 @@ async function renderFull(it){
 }
 const ready = () => items.filter(i=>i.status==='ok');
 
+function blobToB64(b){ return new Promise((ok,no)=>{ const r=new FileReader(); r.onload=()=>ok(String(r.result).split(',')[1]); r.onerror=()=>no(r.error); r.readAsDataURL(b); }); }
+const cropKey = it => [it.crop.x,it.crop.y,it.crop.w,it.crop.h].join(',');
+async function nativeTemp(it){        // write once per crop, reuse for later shares
+  if (it.tmp && it.tmpKey === cropKey(it)) return it.tmp;
+  const f = await renderFull(it);
+  const {path} = await PT.writeTemp({name:f.name, data:await blobToB64(f)});
+  it.tmp = path; it.tmpKey = cropKey(it); return path;
+}
+async function nativeShare(list){
+  setBusy(true, 'تجهيز الصور للمشاركة…');
+  try{
+    const paths=[];
+    for (let i=0;i<list.length;i++){ paths.push(await nativeTemp(list[i])); setProg((i+1)/list.length); $('#stat2').textContent=`تجهيز ${i+1} من ${list.length}…`; }
+    await PT.shareFiles({paths, title:`مشاركة ${paths.length} صورة`});
+  }catch(e){ console.error(e); toast('تعذّرت المشاركة: '+(e.message||e)); }
+  finally{ setBusy(false); }
+}
+async function nativeSave(list){
+  setBusy(true, 'جاري الحفظ في الاستوديو…');
+  let ok=0;
+  try{
+    for (let i=0;i<list.length;i++){
+      const f = await renderFull(list[i]);
+      await PT.saveToGallery({name:f.name, data:await blobToB64(f)}); ok++;
+      setProg((i+1)/list.length); $('#stat2').textContent=`جاري الحفظ ${i+1} من ${list.length}…`;
+    }
+    toast(list.length===1 ? 'تم حفظ الصورة في الاستوديو (ألبوم Crop3x2)' : `تم حفظ ${ok} صورة في الاستوديو — ألبوم Crop3x2`);
+  }catch(e){ console.error(e); toast(ok ? `تم حفظ ${ok} صورة، وتعذّر الباقي` : 'تعذّر الحفظ: '+(e.message||e)); }
+  finally{ setBusy(false); }
+}
+
 async function downloadItem(it){
+  if (it.status!=='ok') return;
+  if (PT) return nativeSave([it]);
   if (it.status!=='ok') return;
   const f = await renderFull(it); saveBlob(f, f.name);
 }
@@ -490,6 +568,7 @@ function canShareFiles(){ try{ return !!(navigator.canShare && navigator.canShar
 
 async function shareItems(list){
   list = list.filter(i=>i.status==='ok'); if(!list.length) return;
+  if (PT) return nativeShare(list);                       // app: everything in one share, no limit
   if (!canShareFiles()){ toast('المشاركة غير مدعومة هنا — سيتم حفظ الصور'); return saveAll(list); }
   setBusy(true, 'تجهيز الصور للمشاركة…');
   let pos = 0;
@@ -513,6 +592,7 @@ async function shareItems(list){
 // save every cropped photo as its own JPEG into the phone (Downloads → appears in the gallery)
 async function saveAll(list){
   list = list.filter(i=>i.status==='ok'); if(!list.length) return;
+  if (PT) return nativeSave(list);
   setBusy(true, 'جاري حفظ الصور في الجهاز…');
   try{
     for (let i=0;i<list.length;i++){
@@ -540,7 +620,7 @@ function toast(msg){ const t=document.createElement('div'); t.className='toast';
 
 $('#shareAll').onclick = async () => {
   const r = ready(); if (!r.length) return;
-  if (IS_ANDROID && r.length > SHARE_MAX_FILES){
+  if (!PT && IS_ANDROID && r.length > SHARE_MAX_FILES){
     const n = Math.ceil(r.length/SHARE_MAX_FILES);
     const v = await sheet(`مشاركة ${r.length} صورة`, [
       {t:`حفظ كل الصور (${r.length}) في الاستوديو`, s:'الأسرع للطباعة: بعدها اختر الكل من الاستوديو أو من تطبيق الطابعة', pri:true, v:'save'},
@@ -553,7 +633,7 @@ $('#shareAll').onclick = async () => {
 };
 $('#zipAll').onclick = async () => {
   const r = ready(); if (!r.length) return;
-  if (IS_MOBILE) return saveAll(r);            // on phones separate photos are what printer apps need
+  if (IS_MOBILE || PT) return saveAll(r);            // on phones separate photos are what printer apps need
   const parts = Math.ceil(r.length/ZIP_BATCH);
   setBusy(true,'تجهيز ملف ZIP…');
   try{
