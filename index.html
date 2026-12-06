@@ -119,11 +119,12 @@
 
   /* editor */
   #ed{position:fixed;inset:0;background:rgba(5,6,9,.94);backdrop-filter:blur(10px);z-index:30;display:none;flex-direction:column;align-items:center;justify-content:center;padding:calc(14px + var(--st)) 14px calc(14px + var(--sb))}
-  #ed.on{display:flex;animation:in .2s ease}
+  #ed.on{display:flex;animation:fade .12s ease}
+  @keyframes fade{from{opacity:0}}
   #ed h3{margin:0 0 14px;font-size:16px;font-weight:600}
-  #edwrap{position:relative;touch-action:none;user-select:none;-webkit-user-select:none}
-  #edimg{display:block;max-width:92vw;max-height:62dvh;border-radius:4px}
-  #edbox{position:absolute;box-shadow:0 0 0 9999px rgba(5,6,9,.62);outline:2px solid var(--acc);cursor:grab;border-radius:2px}
+  #edwrap{position:relative;overflow:hidden;border-radius:4px;touch-action:none;user-select:none;-webkit-user-select:none}
+  #edimg{display:block;max-width:92vw;max-height:62dvh;border-radius:4px;background:#151922}
+  #edbox{position:absolute;box-shadow:0 0 0 9999px rgba(5,6,9,.62);outline:2px solid var(--acc);outline-offset:-2px;cursor:grab;border-radius:2px}
   #edbox::before,#edbox::after{content:"";position:absolute;inset:0;background:
      linear-gradient(to right,transparent 33.2%,rgba(255,255,255,.35) 33.3%,rgba(255,255,255,.35) 33.6%,transparent 33.7%,transparent 66.4%,rgba(255,255,255,.35) 66.5%,rgba(255,255,255,.35) 66.8%,transparent 66.9%)}
   #edbox::after{background:linear-gradient(to bottom,transparent 33.2%,rgba(255,255,255,.35) 33.3%,rgba(255,255,255,.35) 33.6%,transparent 33.7%,transparent 66.4%,rgba(255,255,255,.35) 66.5%,rgba(255,255,255,.35) 66.8%,transparent 66.9%)}
@@ -308,6 +309,7 @@ async function analyze(it){
   it.cv = cv; // kept only until thumb is made
   autoCrop(it);
   await makeThumb(it);
+  await makePreview(it, cv);
   it.cv = null;
 }
 
@@ -517,7 +519,8 @@ $('#zipAll').onclick = async () => {
 };
 $('#clear').onclick = () => {
   if (!confirm('مسح كل الصور من الصفحة؟')) return;
-  for (const it of items){ it.status='gone'; if(it.thumb) URL.revokeObjectURL(it.thumb); }
+  for (const it of items){ it.status='gone'; if(it.thumb) URL.revokeObjectURL(it.thumb); if(it.prev) URL.revokeObjectURL(it.prev); }
+  prevLRU.length=0;
   items.length=0; queue.length=0; shareCursor=0; $('#grid').innerHTML=''; document.body.classList.remove('has');
 };
 
@@ -537,15 +540,31 @@ function updateStat(){
 
 // ---------- manual editor ----------
 let ed = null;
+// light preview copies (~960px) so the editor opens instantly; keep the most recent ones in memory
+const PREV_MAX = 960, PREV_KEEP = 400, prevLRU = [];
+async function makePreview(it, src){
+  const k = Math.min(1, PREV_MAX/Math.max(src.width, src.height));
+  const c = document.createElement('canvas'); c.width=Math.round(src.width*k); c.height=Math.round(src.height*k);
+  c.getContext('2d').drawImage(src, 0, 0, c.width, c.height);
+  const blob = await new Promise(r=>c.toBlob(r,'image/jpeg',0.72)); c.width=c.height=0;
+  if (it.prev) URL.revokeObjectURL(it.prev);
+  it.prev = URL.createObjectURL(blob);
+  prevLRU.push(it);
+  while (prevLRU.length > PREV_KEEP){ const o=prevLRU.shift(); if (o.prev && !prevLRU.includes(o)){ URL.revokeObjectURL(o.prev); o.prev=null; } }
+}
 async function openEditor(it){
   if (it.status!=='ok') return;
-  const url = URL.createObjectURL(it.file);
-  const img = $('#edimg');
-  ed = {it, url, crop:{...it.crop}, orient:it.orient};
-  img.src = url;
-  try { await img.decode(); } catch { const b=await decode(it.file); const c=document.createElement('canvas'); c.width=b.width;c.height=b.height;c.getContext('2d').drawImage(b,0,0); img.src=c.toDataURL('image/jpeg',.85); await img.decode(); }
+  const img = $('#edimg'), box = $('#edbox');
+  ed = {it, crop:{...it.crop}, orient:it.orient};
+  // open right away; show the frame as soon as the (small) preview is on screen
+  box.style.visibility='hidden'; $('#edwrap').querySelectorAll('.edf').forEach(e=>e.remove());
+  img.style.aspectRatio = it.W+'/'+it.H; img.style.width = Math.min(innerWidth*0.92, innerHeight*0.62*it.W/it.H)+'px';
+  img.removeAttribute('src');
   $('#ed').classList.add('on');
-  drawEd();
+  if (!it.prev){ const b = await decode(it.file); await makePreview(it, b); b.close&&b.close(); }
+  if (!ed || ed.it!==it) return;
+  img.onload = () => { if (ed && ed.it===it){ box.style.visibility=''; drawEd(); } };
+  img.src = it.prev;
 }
 function drawEd(){
   const img=$('#edimg'), box=$('#edbox'), k=img.clientWidth/ed.it.W, c=ed.crop;
@@ -572,7 +591,7 @@ $('#edRot').onclick = () => { // switch landscape/portrait, recompute with AI th
 };
 $('#edCancel').onclick = closeEd;
 $('#edSave').onclick = async () => { const it=ed.it; it.crop={...ed.crop}; it.orient=ed.orient; roundCrop(it); closeEd(); await makeThumb(it); };
-function closeEd(){ $('#ed').classList.remove('on'); if(ed) URL.revokeObjectURL(ed.url); ed=null; }
+function closeEd(){ $('#ed').classList.remove('on'); ed=null; }
 </script>
 </body>
 </html>
