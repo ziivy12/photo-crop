@@ -14,8 +14,9 @@
 <link rel="apple-touch-icon" href="icon-180.png">
 <link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+Arabic:wght@400;500;600;700&display=swap" rel="stylesheet" media="print" onload="this.media='all'">
-<link rel="preload" href="vendor/face-api.js" as="script">
-<link rel="preload" href="model/ssd_mobilenetv1_model.bin" as="fetch" crossorigin>
+<link rel="modulepreload" href="vendor/mp/vision_bundle.mjs">
+<link rel="preload" href="vendor/mp/wasm/vision_wasm_internal.wasm" as="fetch" crossorigin>
+<link rel="preload" href="model/efficientdet_lite0.tflite" as="fetch" crossorigin>
 <style>
   :root{
     --bg:#0b0d12;--bg2:#10131a;--card:#151922;--card2:#1b202b;--line:rgba(255,255,255,.08);
@@ -132,6 +133,15 @@
   #ed .row{display:flex;gap:9px;margin-top:18px;width:100%;max-width:460px}
   #ed .row .btn{flex:1}
   #ed p{color:var(--mut);margin:12px 0 0;font-size:13px;text-align:center}
+  .sheet{position:fixed;inset:0;z-index:35;background:rgba(0,0,0,.6);display:flex;align-items:flex-end;justify-content:center;animation:fade .15s}
+  .sh-in{width:100%;max-width:520px;background:#151922;border:1px solid var(--line);border-radius:24px 24px 0 0;padding:20px 16px calc(16px + var(--sb));display:flex;flex-direction:column;gap:10px;animation:up .2s ease}
+  @keyframes up{from{transform:translateY(40px)}}
+  .sh-in>b{font-size:17px;text-align:center;margin-bottom:4px}
+  .sh-in>p{margin:0;color:var(--mut);font-size:13px;text-align:center}
+  .sh-btns{display:flex;flex-direction:column;gap:9px}
+  .sh-btns .btn{height:auto;min-height:56px;padding:10px 14px;flex-direction:column;gap:2px;width:100%}
+  .sh-btns .btn small{font-size:11.5px;font-weight:500;opacity:.8}
+  .sh-x{background:transparent!important;border:0!important;color:var(--mut)}
   .toast{position:fixed;left:50%;bottom:calc(92px + var(--sb));transform:translateX(-50%);background:#222833;border:1px solid var(--line);padding:10px 16px;border-radius:12px;font-size:14px;z-index:40;box-shadow:0 10px 30px rgba(0,0,0,.5)}
   @media(max-width:380px){.feat small{display:none}.chip span{display:none}}
 </style>
@@ -184,7 +194,7 @@
 
 <div class="bar" id="bar"><div class="in">
   <button class="btn pri" id="shareAll"><svg width="20" height="20"><use href="#i-share"/></svg><span id="shareLbl">مشاركة الكل</span></button>
-  <button class="btn ico" id="zipAll" aria-label="تحميل الكل ZIP" title="تحميل الكل ZIP"><svg width="21" height="21"><use href="#i-down"/></svg></button>
+  <button class="btn ico" id="zipAll" aria-label="حفظ الكل" title="حفظ الكل"><svg width="21" height="21"><use href="#i-down"/></svg></button>
   <button class="btn ico" id="clear" aria-label="مسح الكل" title="مسح الكل"><svg width="20" height="20"><use href="#i-trash"/></svg></button>
 </div></div>
 
@@ -205,36 +215,35 @@ const $ = s => document.querySelector(s);
 const items = [];          // {id,file,W,H,crop,faces,orient,thumb,status,el}
 let queue = [], running = false, aiReady = false, aiFailed = false;
 let shareCursor = 0;
-const SHARE_BATCH = 20, ZIP_BATCH = 150, ANALYZE_MAX = 1280, THUMB = 360, JPEG_Q = 0.95;
+const IS_ANDROID = /Android/i.test(navigator.userAgent), IS_MOBILE = IS_ANDROID || /iPhone|iPad|iPod/i.test(navigator.userAgent) || (navigator.maxTouchPoints>1 && /Mac/.test(navigator.platform));
+// Chrome/Samsung Internet on Android allow max 10 files and 50 MB per share (browser rule); iPhone has no fixed limit (memory only)
+const SHARE_MAX_FILES = IS_ANDROID ? 10 : 60, SHARE_MAX_BYTES = IS_ANDROID ? 46e6 : 600e6;
+const SHARE_BATCH = SHARE_MAX_FILES, ZIP_BATCH = 150, ANALYZE_MAX = 1280, THUMB = 360, JPEG_Q = 0.93;
 const MAX_OUT_PIXELS = 16_000_000; // iOS canvas limit safety
 
 // ---------- AI model ----------
-let personDet = null;
+let personDet = null, faceDet = null;
 function loadScript(src){ return new Promise((ok,no)=>{ const e=document.createElement('script'); e.src=src; e.onload=ok; e.onerror=()=>no(new Error('load '+src)); document.head.appendChild(e); }); }
+// light on-device models (MediaPipe, runs on the CPU with SIMD) — same speed on every phone, no graphics-card dependency
 (async () => {
-  const faceP = (async () => {
-    await Promise.all([loadScript('vendor/face-api.js'), loadScript('vendor/smartcrop.js').catch(()=>{})]);
-    await faceapi.tf.setBackend('webgl').catch(()=>{});
-    await faceapi.tf.ready();
-    await faceapi.nets.ssdMobilenetv1.loadFromUri('model');
-  })();
-  const personP = (async () => {
-    const mp = await import('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.21/vision_bundle.mjs');
-    const fs = await mp.FilesetResolver.forVisionTasks('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.21/wasm');
-    const mk = d => mp.ObjectDetector.createFromOptions(fs, {baseOptions:{modelAssetPath:'model/efficientdet_lite2.tflite', delegate:d},
-      runningMode:'IMAGE', scoreThreshold:0.3, maxResults:60, categoryAllowlist:['person']});
-    personDet = await mk('GPU').catch(() => mk('CPU'));
-  })();
-  personP.catch(e => console.error('persons', e)).then(setChip);
-  // start as soon as faces are ready; give the person model a short head start, it joins whenever it finishes
-  const [f] = await Promise.allSettled([faceP, Promise.race([personP.catch(()=>{}), new Promise(r=>setTimeout(r,15000))])]);
-  if (f.status==='rejected') console.error('faces', f.reason);
-  aiReady = f.status==='fulfilled'; aiFailed = !aiReady;
+  loadScript('vendor/smartcrop.js').catch(()=>{});
+  try{
+    const mp = await import('./vendor/mp/vision_bundle.mjs');
+    const fs = await mp.FilesetResolver.forVisionTasks(new URL('vendor/mp/wasm', location.href).href);
+    const [f, p] = await Promise.allSettled([
+      mp.FaceDetector.createFromOptions(fs, {baseOptions:{modelAssetPath:'model/blaze_face_short_range.tflite', delegate:'CPU'},
+        runningMode:'IMAGE', minDetectionConfidence:0.5, minSuppressionThreshold:0.3}),
+      mp.ObjectDetector.createFromOptions(fs, {baseOptions:{modelAssetPath:'model/efficientdet_lite0.tflite', delegate:'CPU'},
+        runningMode:'IMAGE', scoreThreshold:0.3, maxResults:60, categoryAllowlist:['person']}) ]);
+    if (f.status==='fulfilled') faceDet = f.value; else console.error('faces', f.reason);
+    if (p.status==='fulfilled') personDet = p.value; else console.error('persons', p.reason);
+  }catch(e){ console.error('mediapipe', e); }
+  aiReady = !!(faceDet || personDet); aiFailed = !aiReady;
   setChip(); pump();
 })();
 function setChip(){
   if (!aiReady && !aiFailed) return;
-  const parts = [aiReady?'كشف الوجوه':null, personDet?'كشف الأشخاص':null].filter(Boolean);
+  const parts = [faceDet?'كشف الوجوه':null, personDet?'كشف الأشخاص':null].filter(Boolean);
   const chip=$('#aiState'); chip.classList.add(parts.length?'ok':'bad'); chip.title = parts.join(' + ');
   chip.querySelector('span').textContent = parts.length ? 'الذكاء الاصطناعي جاهز' : 'وضع القص البسيط';
   updateStat();
@@ -293,43 +302,45 @@ async function decode(file){
   }
 }
 
+const BENCH = /bench/.test(location.search), T = {};
+const tm = (k,t0) => { if (BENCH) T[k]=(T[k]||0)+performance.now()-t0; };
 async function analyze(it){
-  const bmp = await decode(it.file);
+  let t0=performance.now();
+  const bmp = await decode(it.file); tm('decode',t0); t0=performance.now();
   it.W = bmp.width; it.H = bmp.height;
   const s = Math.min(1, ANALYZE_MAX / Math.max(it.W, it.H));
   const cv = document.createElement('canvas');
   cv.width = Math.round(it.W*s); cv.height = Math.round(it.H*s);
   cv.getContext('2d').drawImage(bmp, 0, 0, cv.width, cv.height);
-  bmp.close && bmp.close();
+  bmp.close && bmp.close(); tm('resize',t0); t0=performance.now();
 
-  it.faces = aiReady ? (await detectFaces(cv)).map(f => ({x:f.x/s, y:f.y/s, w:f.w/s, h:f.h/s, score:f.score})) : [];
-  it.persons = personDet ? detectPersons(cv).map(f => ({x:f.x/s, y:f.y/s, w:f.w/s, h:f.h/s, score:f.score})) : [];
+  it.faces = faceDet ? detectFaces(cv).map(f => ({x:f.x/s, y:f.y/s, w:f.w/s, h:f.h/s, score:f.score})) : []; tm('faces',t0); t0=performance.now();
+  it.persons = personDet ? detectPersons(cv).map(f => ({x:f.x/s, y:f.y/s, w:f.w/s, h:f.h/s, score:f.score})) : []; tm('persons',t0); t0=performance.now();
   it.smart = null;
-  if (!it.faces.length && !it.persons.length) it.smart = await smartFocus(cv, s);
+  if (!it.faces.length && !it.persons.length) it.smart = await smartFocus(cv, s); tm('smart',t0); t0=performance.now();
   it.cv = cv; // kept only until thumb is made
   autoCrop(it);
   await makeThumb(it);
   await makePreview(it, cv);
-  it.cv = null;
+  it.cv = null; tm('thumbs',t0);
+  if (BENCH) console.log('BENCH '+Object.entries(T).map(([k,v])=>k+'='+(v/1000).toFixed(1)+'s').join(' '));
 }
 
-// detection on whole image + overlapping tiles along the long side (catches small faces in group photos)
-async function detectFaces(cv){
-  const opt = new faceapi.SsdMobilenetv1Options({minConfidence:0.45, maxResults:200});
+// faces on the whole image + 2 overlapping tiles along the long side (makes small faces in group photos bigger for the model)
+function detectFaces(cv){
   const all = [];
-  const run = async (src, ox, oy) => {
-    const r = await faceapi.detectAllFaces(src, opt);
-    for (const d of r){ const b=d.box; all.push({x:b.x+ox,y:b.y+oy,w:b.width,h:b.height,score:d.score}); }
+  const run = (src, ox, oy, k) => {
+    try{ for (const d of faceDet.detect(src).detections||[]){ const b=d.boundingBox;
+      all.push({x:b.originX/k+ox, y:b.originY/k+oy, w:b.width/k, h:b.height/k, score:d.categories[0].score}); } }catch(e){ console.warn(e); }
   };
-  await run(cv,0,0);
+  run(cv,0,0,1);
   const W=cv.width, H=cv.height, land = W>=H, L = land?W:H, S = land?H:W;
-  const n = 2;              // tiles along long side
-  const tileL = Math.min(L, Math.max(S, L/n*1.35));
-  for (let i=0;i<n;i++){
-    const st = Math.round((L-tileL) * (n===1?0:i/(n-1)));
-    const t = document.createElement('canvas');
-    if (land){ t.width=tileL; t.height=H; t.getContext('2d').drawImage(cv, st,0,tileL,H, 0,0,tileL,H); await run(t, st, 0); }
-    else     { t.width=W; t.height=tileL; t.getContext('2d').drawImage(cv, 0,st,W,tileL, 0,0,W,tileL); await run(t, 0, st); }
+  const tileL = Math.min(L, Math.max(S, L*0.68));
+  for (let i=0;i<2;i++){
+    const st = Math.round((L-tileL)*i);
+    const t = document.createElement('canvas'), k = Math.min(1, 640/Math.max(land?tileL:W, land?H:tileL));
+    if (land){ t.width=tileL*k; t.height=H*k; t.getContext('2d').drawImage(cv, st,0,tileL,H, 0,0,t.width,t.height); run(t, st, 0, k); }
+    else     { t.width=W*k; t.height=tileL*k; t.getContext('2d').drawImage(cv, 0,st,W,tileL, 0,0,t.width,t.height); run(t, 0, st, k); }
   }
   return nms(all);
 }
@@ -465,43 +476,84 @@ function saveBlob(blob, name){
   setTimeout(()=>{URL.revokeObjectURL(a.href);a.remove();},4000);
 }
 
+// render the next group of files that fits one share (count + size limits)
+async function renderBatch(list, from, onProg){
+  const files=[]; let bytes=0, i=from;
+  while (i<list.length && files.length<SHARE_MAX_FILES){
+    const f = await renderFull(list[i]);
+    if (files.length && bytes+f.size > SHARE_MAX_BYTES) break;
+    files.push(f); bytes+=f.size; i++; onProg && onProg(i);
+  }
+  return {files, next:i};
+}
+function canShareFiles(){ try{ return !!(navigator.canShare && navigator.canShare({files:[new File([new Blob(['x'],{type:'image/jpeg'})],'t.jpg',{type:'image/jpeg'})]})); }catch{ return false; } }
+
 async function shareItems(list){
   list = list.filter(i=>i.status==='ok'); if(!list.length) return;
+  if (!canShareFiles()){ toast('المشاركة غير مدعومة هنا — سيتم حفظ الصور'); return saveAll(list); }
   setBusy(true, 'تجهيز الصور للمشاركة…');
+  let pos = 0;
   try{
-    const t0=performance.now();
-    const files=[]; for (let i=0;i<list.length;i++){ files.push(await renderFull(list[i])); setProg((i+1)/list.length); }
-    if (navigator.canShare && navigator.canShare({files})) {
-      // browsers allow share only shortly after a tap: if preparing took long, ask for one more tap
-      if (performance.now()-t0 > 3000) await tapToShare(files.length);
-      await navigator.share({files}); return true;
+    while (pos < list.length){
+      const t0 = performance.now();
+      const {files, next} = await renderBatch(list, pos, i=>setProg(i/list.length));
+      const label = list.length<=files.length ? `${files.length} صورة جاهزة` : `الصور ${pos+1}–${next} من ${list.length}`;
+      // a share must follow a tap: ask for one when preparing took a while or for every batch after the first
+      if (pos>0 || performance.now()-t0 > 2500) await sheet(label, [{t:'مشاركة', pri:true, v:'go'}]).then(v=>{ if(v!=='go'){const e=new Error('c');e.name='AbortError';throw e;} });
+      await navigator.share({files});
+      pos = next;
     }
-    alert('المشاركة المباشرة غير مدعومة في هذا المتصفح — سيتم تحميل الصور بدلاً منها.');
-    for (const f of files) saveBlob(f, f.name);
-    return true;
-  }catch(e){ if(e.name!=='AbortError'){console.error(e);alert('تعذّرت المشاركة: '+e.message);} return false; }
-  finally{ setBusy(false); }
+    if (list.length > SHARE_MAX_FILES) toast(`تمت مشاركة كل الصور (${list.length})`);
+  }catch(e){
+    if (e.name!=='AbortError'){ console.error(e); toast('تعذّرت المشاركة: '+e.message); }
+    else if (pos>0) toast(`تمت مشاركة ${pos} من ${list.length}`);
+  } finally { setBusy(false); }
 }
-function tapToShare(n){
-  return new Promise((res, rej) => {
-    const o=document.createElement('div');
-    o.style.cssText='position:fixed;inset:0;z-index:30;background:rgba(0,0,0,.75);display:flex;align-items:center;justify-content:center;flex-direction:column;gap:12px';
-    o.innerHTML=`<button class="btn pri" style="font-size:20px;padding:16px 26px">📤 ${n} صورة جاهزة — اضغط للمشاركة</button><button class="btn">إلغاء</button>`;
-    const [go,no]=o.querySelectorAll('button');
-    go.onclick=()=>{o.remove();res();}; no.onclick=()=>{o.remove();const e=new Error('cancel');e.name='AbortError';rej(e);};
+
+// save every cropped photo as its own JPEG into the phone (Downloads → appears in the gallery)
+async function saveAll(list){
+  list = list.filter(i=>i.status==='ok'); if(!list.length) return;
+  setBusy(true, 'جاري حفظ الصور في الجهاز…');
+  try{
+    for (let i=0;i<list.length;i++){
+      const f = await renderFull(list[i]); saveBlob(f, f.name);
+      setProg((i+1)/list.length); $('#stat2').textContent = `جاري الحفظ ${i+1} من ${list.length}…`;
+      await new Promise(r=>setTimeout(r, 350));
+    }
+    toast(`تم حفظ ${list.length} صورة — تجدها في الاستوديو (مجلد التنزيلات)`);
+  } finally { setBusy(false); }
+}
+
+// small bottom sheet with choices; resolves with the chosen value (or null)
+function sheet(title, opts, note){
+  return new Promise(res=>{
+    const o=document.createElement('div'); o.className='sheet';
+    o.innerHTML=`<div class="sh-in"><b>${title}</b>${note?`<p>${note}</p>`:''}<div class="sh-btns"></div><button class="btn sh-x">إلغاء</button></div>`;
+    const box=o.querySelector('.sh-btns');
+    for (const op of opts){ const b=document.createElement('button'); b.className='btn'+(op.pri?' pri':''); b.innerHTML=op.t+(op.s?`<small>${op.s}</small>`:''); b.onclick=()=>{o.remove();res(op.v);}; box.appendChild(b); }
+    o.querySelector('.sh-x').onclick=()=>{o.remove();res(null);};
+    o.addEventListener('click',e=>{ if(e.target===o){o.remove();res(null);} });
     document.body.appendChild(o);
   });
 }
+function toast(msg){ const t=document.createElement('div'); t.className='toast'; t.textContent=msg; document.body.appendChild(t); setTimeout(()=>t.remove(),3800); }
+
 $('#shareAll').onclick = async () => {
   const r = ready(); if (!r.length) return;
-  if (shareCursor >= r.length) shareCursor = 0;
-  const batch = r.slice(shareCursor, shareCursor+SHARE_BATCH);
-  const ok = await shareItems(batch);
-  if (ok) shareCursor += batch.length;
-  updateStat();
+  if (IS_ANDROID && r.length > SHARE_MAX_FILES){
+    const n = Math.ceil(r.length/SHARE_MAX_FILES);
+    const v = await sheet(`مشاركة ${r.length} صورة`, [
+      {t:`حفظ كل الصور (${r.length}) في الاستوديو`, s:'الأسرع للطباعة: بعدها اختر الكل من الاستوديو أو من تطبيق الطابعة', pri:true, v:'save'},
+      {t:`مشاركة على ${n} دفعات`, s:'أندرويد يسمح بـ 10 صور في كل مشاركة — ضغطة لكل دفعة', v:'share'} ]);
+    if (v==='save') return saveAll(r);
+    if (v==='share') return shareItems(r);
+    return;
+  }
+  shareItems(r);
 };
 $('#zipAll').onclick = async () => {
   const r = ready(); if (!r.length) return;
+  if (IS_MOBILE) return saveAll(r);            // on phones separate photos are what printer apps need
   const parts = Math.ceil(r.length/ZIP_BATCH);
   setBusy(true,'تجهيز ملف ZIP…');
   try{
@@ -521,7 +573,7 @@ $('#clear').onclick = () => {
   if (!confirm('مسح كل الصور من الصفحة؟')) return;
   for (const it of items){ it.status='gone'; if(it.thumb) URL.revokeObjectURL(it.thumb); if(it.prev) URL.revokeObjectURL(it.prev); }
   prevLRU.length=0;
-  items.length=0; queue.length=0; shareCursor=0; $('#grid').innerHTML=''; document.body.classList.remove('has');
+  items.length=0; queue.length=0; $('#grid').innerHTML=''; document.body.classList.remove('has');
 };
 
 function setBusy(b,msg){ document.querySelectorAll('.bar .btn').forEach(x=>x.disabled=b); $('#prog').style.display=b?'block':'none'; setProg(0); if(msg) $('#stat2').textContent=msg; if(!b){ $('#stat2').textContent='اضغط على أي صورة لتعديل القص يدوياً'; updateStat(); } }
@@ -534,8 +586,7 @@ function updateStat(){
   if (tot && !$('#prog').offsetParent) $('#stat2').textContent = loading ? 'أول مرة فقط — يبدأ القص تلقائياً بعد قليل' : 'اضغط على أي صورة لتعديل القص يدوياً';
   if (loading && tot) { $('#stat').textContent = 'جاري تجهيز الذكاء الاصطناعي…'; return; }
   $('#stat').textContent = done<tot ? `جاري القص… ${done} من ${tot}` : `${r} صورة جاهزة للطباعة` + (bad?` · ${bad} تعذّرت`:'');
-  $('#shareLbl').textContent = r<=SHARE_BATCH ? 'مشاركة الكل'
-     : (shareCursor>=r ? 'مشاركة من البداية' : `مشاركة ${shareCursor+1}–${Math.min(r,shareCursor+SHARE_BATCH)} من ${r}`);
+  $('#shareLbl').textContent = 'مشاركة الكل';
 }
 
 // ---------- manual editor ----------
