@@ -88,7 +88,7 @@
   @media(min-width:640px){#grid{grid-template-columns:repeat(3,1fr)}}
   @media(min-width:900px){#grid{grid-template-columns:repeat(4,1fr)}}
   @media(min-width:1100px){#grid{grid-template-columns:repeat(5,1fr)}}
-  .it{background:var(--card);border:1px solid var(--line);border-radius:18px;overflow:hidden;display:flex;flex-direction:column;animation:in .35s ease both}
+  .it{content-visibility:auto;contain-intrinsic-size:auto 250px;background:var(--card);border:1px solid var(--line);border-radius:18px;overflow:hidden;display:flex;flex-direction:column;animation:in .35s ease both}
   @keyframes in{from{opacity:0;transform:translateY(8px)}}
   .it .ph{aspect-ratio:1/1;display:flex;align-items:center;justify-content:center;background:repeating-conic-gradient(#12151c 0 25%,#151922 0 50%) 0 0/18px 18px;position:relative;cursor:pointer;padding:10px}
   .it .ph img{position:absolute;inset:0;margin:auto;max-width:calc(100% - 20px);max-height:calc(100% - 20px);display:block;border-radius:6px;box-shadow:0 10px 24px -8px rgba(0,0,0,.8),0 0 0 1px rgba(255,255,255,.08)}
@@ -171,7 +171,7 @@
       <div class="frames"><span class="f1"></span><span class="f2"></span><span class="f3"><svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="#03241a" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 2v14a2 2 0 0 0 2 2h14"/><path d="M18 22V8a2 2 0 0 0-2-2H2"/></svg></span></div>
       <b>اختر الصور من جهازك</b>
       <small class="web-only">أو اسحبها هنا — بدون حد للعدد، حتى 2000 صورة</small>
-      <small class="app-only">بدون حد للعدد — أو من الاستوديو: حدّد الصور ← مشاركة ← «قصّ 3:2»</small>
+      <small class="app-only">بدون أي حد للعدد — اختر ألبوم كامل أو صور معيّنة</small>
       <span class="cta"><svg width="18" height="18"><use href="#i-img"/></svg> اختيار الصور</span>
     </label>
     <div class="feats">
@@ -259,13 +259,33 @@ if (NATIVE) (async () => {
     importShared();
   }catch(e){ console.error('native init', e); }
 })();
+// app: own pickers — a whole album/folder (no limit) or chosen photos (no 100-photo cap)
+function toFiles(images){
+  const conv = u => (window.Capacitor && Capacitor.convertFileSrc) ? Capacitor.convertFileSrc(u) : capacitorExports.Capacitor.convertFileSrc(u);
+  return images.map(m => ({name:m.name, type:m.type || 'image/jpeg', url:conv(m.uri), lazy:true}));
+}
+async function nativePick(){
+  const v = await sheet('إضافة صور', [
+    {t:'ألبوم أو مجلد كامل', s:'بدون أي حد — كل صور المجلد مرة وحدة (مثل الكاميرا أو واتساب)', pri:true, v:'folder'},
+    {t:'اختيار صور معيّنة', s:'حدّد الصور بنفسك — للمئات والآلاف الأسهل «ألبوم كامل»', v:'pick'} ]);
+  if (!v) return;
+  try{
+    const {images} = await (v==='folder' ? PT.pickFolder() : PT.pickImages());
+    if (!images || !images.length){ if (v==='folder') toast('ما فيه صور في هذا المجلد'); return; }
+    addFiles(toFiles(images));
+    toast(`تمت إضافة ${images.length} صورة`);
+  }catch(e){ console.error(e); toast('تعذّر فتح الصور: '+(e.message||e)); }
+}
+document.addEventListener('click', e => {
+  if (!PT || !e.target.closest('#drop, .addmore')) return;
+  e.preventDefault(); nativePick();
+}, true);
 // photos shared into the app from the gallery: read them lazily (no copy) through the app's local server
 async function importShared(){
   try{
     const {images} = await PT.getSharedImages();
     if (!images || !images.length) return;
-    const conv = u => (window.Capacitor && Capacitor.convertFileSrc) ? Capacitor.convertFileSrc(u) : capacitorExports.Capacitor.convertFileSrc(u);
-    addFiles(images.map(m => ({name:m.name, type:m.type || 'image/jpeg', url:conv(m.uri), lazy:true})));
+    addFiles(toFiles(images));
     toast(`تم استلام ${images.length} صورة`);
   }catch(e){ console.error('shared', e); }
 }
@@ -495,7 +515,7 @@ async function makeThumb(it, src){
   it.thumb = URL.createObjectURL(blob);
   const ph = it.el.querySelector('.ph');
   const nf=(it.faces||[]).length, np=(it.persons||[]).length;
-  ph.innerHTML = `<img src="${it.thumb}" alt=""><div class="badges"><span class="badge">${it.orient==='L'?'أفقي':'عمودي'}</span>${nf?`<span class="badge">${nf} ${nf>2&&nf<11?'وجوه':'وجه'}</span>`:(np?`<span class="badge">${np} شخص</span>`:'')}</div><span class="edit-hint"><svg width="14" height="14"><use href="#i-edit"/></svg></span>`;
+  ph.innerHTML = `<img src="${it.thumb}" alt="" loading="lazy" decoding="async"><div class="badges"><span class="badge">${it.orient==='L'?'أفقي':'عمودي'}</span>${nf?`<span class="badge">${nf} ${nf>2&&nf<11?'وجوه':'وجه'}</span>`:(np?`<span class="badge">${np} شخص</span>`:'')}</div><span class="edit-hint"><svg width="14" height="14"><use href="#i-edit"/></svg></span>`;
 }
 
 // ---------- export ----------
@@ -518,14 +538,45 @@ async function nativeTemp(it){        // write once per crop, reuse for later sh
   if (it.tmp && it.tmpKey === cropKey(it)) return it.tmp;
   const f = await renderFull(it);
   const {path} = await PT.writeTemp({name:f.name, data:await blobToB64(f)});
-  it.tmp = path; it.tmpKey = cropKey(it); return path;
+  it.tmp = path; it.tmpSize = f.size; it.tmpKey = cropKey(it); return path;
 }
+// Android carries one share in a ~1 MB system message: about 2500 photos at most, so big sets go in groups of 1000
+let SHARE_CHUNK = 1000;
 async function nativeShare(list){
+  let n = Math.ceil(list.length/SHARE_CHUNK);
+  if (n > 1){
+    const v = await sheet(`مشاركة ${list.length} صورة`, [
+      {t:`مشاركة على ${n} دفعات`, s:`أندرويد يسمح بحد أقصى ${SHARE_CHUNK} صورة في المشاركة الواحدة — ضغطة وحدة لكل دفعة`, pri:true, v:'share'},
+      {t:`حفظ كل الصور (${list.length}) في الاستوديو`, s:'بدون أي حد — بعدها اختر الألبوم Crop3x2 من تطبيق الطابعة', v:'save'} ]);
+    if (v==='save') return nativeSave(list);
+    if (v!=='share') return;
+  }
   setBusy(true, 'تجهيز الصور للمشاركة…');
+  let pos = 0, bytes = 0, made = 0;
   try{
-    const paths=[];
-    for (let i=0;i<list.length;i++){ paths.push(await nativeTemp(list[i])); setProg((i+1)/list.length); $('#stat2').textContent=`تجهيز ${i+1} من ${list.length}…`; }
-    await PT.shareFiles({paths, title:`مشاركة ${paths.length} صورة`});
+    while (pos < list.length){
+      const part = list.slice(pos, pos+SHARE_CHUNK), paths = [];
+      for (let i=0;i<part.length;i++){
+        const it = part[i], fresh = !(it.tmp && it.tmpKey === cropKey(it));
+        paths.push(await nativeTemp(it));
+        if (fresh){ bytes += it.tmpSize || 0; made++; }
+        if (made===3 || (made>0 && made%200===0)){         // what's still needed vs. free space on the phone
+          const {free} = await PT.tempSpace(), left = (bytes/made)*(list.length-pos-i-1);
+          if (left > free - 150e6){ toast(`مساحة الجوال ما تكفي لتجهيز ${list.length} صورة — فرّغ مساحة أو استخدم «حفظ الكل»`); return; }
+        }
+        setProg((pos+i+1)/list.length); $('#stat2').textContent=`تجهيز ${pos+i+1} من ${list.length}…`;
+      }
+      const k = Math.floor(pos/SHARE_CHUNK)+1; n = Math.ceil(list.length/SHARE_CHUNK);
+      if (pos > 0 && await sheet(`الدفعة ${k} من ${n} جاهزة (${paths.length} صورة)`, [{t:'مشاركة', pri:true, v:'go'}]) !== 'go'){
+        toast(`تمت مشاركة ${pos} من ${list.length}`); return; }
+      try{ await PT.shareFiles({paths, title:`مشاركة ${paths.length} صورة`}); }
+      catch(e){
+        if (/Failure from system|TooLarge/i.test(e.message||'') && SHARE_CHUNK > 100){ SHARE_CHUNK = Math.floor(SHARE_CHUNK/2); continue; }  // too big for this phone: smaller groups
+        throw e;
+      }
+      pos += paths.length;
+    }
+    if (n > 1) toast(`تمت مشاركة كل الصور (${list.length})`);
   }catch(e){ console.error(e); toast('تعذّرت المشاركة: '+(e.message||e)); }
   finally{ setBusy(false); }
 }
@@ -653,6 +704,7 @@ $('#clear').onclick = () => {
   if (!confirm('مسح كل الصور من الصفحة؟')) return;
   for (const it of items){ it.status='gone'; if(it.thumb) URL.revokeObjectURL(it.thumb); if(it.prev) URL.revokeObjectURL(it.prev); }
   prevLRU.length=0;
+  if (PT) PT.clearTemp().catch(()=>{});
   items.length=0; queue.length=0; $('#grid').innerHTML=''; document.body.classList.remove('has');
 };
 
