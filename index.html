@@ -262,7 +262,7 @@ if (NATIVE) (async () => {
 // app: own pickers — a whole album/folder (no limit) or chosen photos (no 100-photo cap)
 function toFiles(images){
   const conv = u => (window.Capacitor && Capacitor.convertFileSrc) ? Capacitor.convertFileSrc(u) : capacitorExports.Capacitor.convertFileSrc(u);
-  return images.map(m => ({name:m.name, type:m.type || 'image/jpeg', url:conv(m.uri), lazy:true}));
+  return images.map(m => ({name:m.name, type:m.type || 'image/jpeg', url:conv(m.uri), uri:m.uri, lazy:true}));
 }
 async function nativePick(){
   const v = await sheet('إضافة صور', [
@@ -349,7 +349,7 @@ async function pump(){
     updateStat();
     await new Promise(r=>setTimeout(r,0));
   }
-  running = false; stayAwake(false); updateStat();
+  running = false; stayAwake(false); updateStat(); prewarm();
 }
 
 async function getBlob(file){
@@ -534,12 +534,67 @@ const ready = () => items.filter(i=>i.status==='ok');
 
 function blobToB64(b){ return new Promise((ok,no)=>{ const r=new FileReader(); r.onload=()=>ok(String(r.result).split(',')[1]); r.onerror=()=>no(r.error); r.readAsDataURL(b); }); }
 const cropKey = it => [it.crop.x,it.crop.y,it.crop.w,it.crop.h].join(',');
-async function nativeTemp(it){        // write once per crop, reuse for later shares
-  if (it.tmp && it.tmpKey === cropKey(it)) return it.tmp;
+const hasTmp = it => !!(it.tmp && it.tmpKey === cropKey(it));
+async function nativeTemp(it){        // in-page export (fallback): write once per crop, reuse for later shares
+  if (hasTmp(it)) return it.tmp;
   const f = await renderFull(it);
   const {path} = await PT.writeTemp({name:f.name, data:await blobToB64(f)});
-  it.tmp = path; it.tmpSize = f.size; it.tmpKey = cropKey(it); return path;
+  it.tmp = path; it.tmpKey = cropKey(it); return path;
 }
+// fast export in the app: Android crops straight from the original file on several cores (no re-decode in the
+// page, no 5 MB text per photo over the bridge). Photos it can't do are redone here the old way.
+const progTags = {};
+let progHooked = false;
+function nativeJob(it, dest){
+  const c = it.crop, j = {name:outName(it), uri:it.file.uri || '', x:c.x, y:c.y, w:c.w, h:c.h, W:it.W, H:it.H};
+  if (dest==='gallery' && hasTmp(it)) j.src = it.tmp;            // already prepared for sharing: just copy it
+  return j;
+}
+async function nativeExport(list, dest, onProg, opts={}){
+  if (!progHooked){ progHooked = true; PT.addListener('cropProgress', p => { const f = progTags[p.tag]; if (f) f(p.done); }); }
+  const GROUP = opts.group || 24, out = [];
+  let base = 0;
+  for (let g=0; g<list.length; g+=GROUP){
+    if (opts.stop && opts.stop()) break;
+    const part = list.slice(g, g+GROUP), tag = Math.random().toString(36).slice(2);
+    progTags[tag] = d => onProg && onProg(base + d);
+    let res;
+    try { res = (await PT.cropBatch({jobs:part.map(it=>nativeJob(it, dest)), dest, tag, minFree:opts.minFree || 150e6})).results; }
+    catch(e){ console.error('cropBatch', e); res = part.map(()=>({ok:false, error:String(e.message||e)})); }
+    finally { delete progTags[tag]; }
+    for (let i=0;i<part.length;i++){
+      const it = part[i], r = res[i] || {ok:false};
+      if (r.ok){ if (dest==='cache'){ it.tmp = r.path; it.tmpKey = cropKey(it); } out.push(true); continue; }
+      if (r.error === 'nospace') { const e = new Error('nospace'); e.nospace = true; throw e; }
+      if (opts.noFallback){ it.warmFail = cropKey(it); out.push(false); continue; }
+      console.warn('native export fallback', it.file.name, r.error);
+      if (dest==='cache') await nativeTemp(it);
+      else { const f = await renderFull(it); await PT.saveToGallery({name:f.name, data:await blobToB64(f)}); }
+      out.push(true);
+    }
+    base += part.length; onProg && onProg(base);
+  }
+  return out;
+}
+// prepare share copies in the background once cropping is done, so «مشاركة الكل» is instant
+let warmP = null, warmStop = false;
+function prewarm(){
+  if (!PT || warmP) return;
+  warmStop = false;
+  warmP = (async () => {
+    await 0;                       // let warmP be set before this can finish
+    try{
+      while (!warmStop && !running && !busy && !ed){
+        const todo = ready().filter(it => !hasTmp(it) && it.warmFail !== cropKey(it)).slice(0, 8);
+        if (!todo.length) break;
+        await nativeExport(todo, 'cache', null, {noFallback:true, minFree:1.5e9, group:8});
+      }
+    }catch(e){ /* no space for background copies: they'll be made when sharing */ }
+    finally{ warmP = null; }
+  })();
+}
+async function stopWarm(){ warmStop = true; if (warmP) await warmP; }
+
 // Android carries one share in a ~1 MB system message: about 2500 photos at most, so big sets go in groups of 1000
 let SHARE_CHUNK = 1000;
 async function nativeShare(list){
@@ -552,20 +607,15 @@ async function nativeShare(list){
     if (v!=='share') return;
   }
   setBusy(true, 'تجهيز الصور للمشاركة…');
-  let pos = 0, bytes = 0, made = 0;
+  await stopWarm();
+  let pos = 0;
   try{
     while (pos < list.length){
-      const part = list.slice(pos, pos+SHARE_CHUNK), paths = [];
-      for (let i=0;i<part.length;i++){
-        const it = part[i], fresh = !(it.tmp && it.tmpKey === cropKey(it));
-        paths.push(await nativeTemp(it));
-        if (fresh){ bytes += it.tmpSize || 0; made++; }
-        if (made===3 || (made>0 && made%200===0)){         // what's still needed vs. free space on the phone
-          const {free} = await PT.tempSpace(), left = (bytes/made)*(list.length-pos-i-1);
-          if (left > free - 150e6){ toast(`مساحة الجوال ما تكفي لتجهيز ${list.length} صورة — فرّغ مساحة أو استخدم «حفظ الكل»`); return; }
-        }
-        setProg((pos+i+1)/list.length); $('#stat2').textContent=`تجهيز ${pos+i+1} من ${list.length}…`;
-      }
+      const part = list.slice(pos, pos+SHARE_CHUNK), need = part.filter(it => !hasTmp(it));
+      const doneBefore = pos + part.length - need.length;
+      const show = d => { setProg((doneBefore+d)/list.length); $('#stat2').textContent=`تجهيز ${doneBefore+d} من ${list.length}…`; };
+      if (need.length) await nativeExport(need, 'cache', show);
+      const paths = part.map(it => it.tmp);
       const k = Math.floor(pos/SHARE_CHUNK)+1; n = Math.ceil(list.length/SHARE_CHUNK);
       if (pos > 0 && await sheet(`الدفعة ${k} من ${n} جاهزة (${paths.length} صورة)`, [{t:'مشاركة', pri:true, v:'go'}]) !== 'go'){
         toast(`تمت مشاركة ${pos} من ${list.length}`); return; }
@@ -577,21 +627,19 @@ async function nativeShare(list){
       pos += paths.length;
     }
     if (n > 1) toast(`تمت مشاركة كل الصور (${list.length})`);
-  }catch(e){ console.error(e); toast('تعذّرت المشاركة: '+(e.message||e)); }
+  }catch(e){ console.error(e); toast(e.nospace ? 'مساحة الجوال ما تكفي — فرّغ مساحة أو شارك عدد أقل' : 'تعذّرت المشاركة: '+(e.message||e)); }
   finally{ setBusy(false); }
 }
 async function nativeSave(list){
   setBusy(true, 'جاري الحفظ في الاستوديو…');
-  let ok=0;
+  await stopWarm();
+  let ok = 0;
   try{
-    for (let i=0;i<list.length;i++){
-      const f = await renderFull(list[i]);
-      await PT.saveToGallery({name:f.name, data:await blobToB64(f)}); ok++;
-      setProg((i+1)/list.length); $('#stat2').textContent=`جاري الحفظ ${i+1} من ${list.length}…`;
-    }
+    await nativeExport(list, 'gallery', d => { ok = d; setProg(d/list.length); $('#stat2').textContent=`جاري الحفظ ${d} من ${list.length}…`; });
+    ok = list.length;
     toast(list.length===1 ? 'تم حفظ الصورة في الاستوديو (ألبوم Crop3x2)' : `تم حفظ ${ok} صورة في الاستوديو — ألبوم Crop3x2`);
-  }catch(e){ console.error(e); toast(ok ? `تم حفظ ${ok} صورة، وتعذّر الباقي` : 'تعذّر الحفظ: '+(e.message||e)); }
-  finally{ setBusy(false); }
+  }catch(e){ console.error(e); toast(e.nospace ? `مساحة الجوال ما تكفي — تم حفظ ${ok} صورة` : (ok ? `تم حفظ ${ok} صورة، وتعذّر الباقي` : 'تعذّر الحفظ: '+(e.message||e))); }
+  finally{ setBusy(false); prewarm(); }
 }
 
 async function downloadItem(it){
@@ -708,7 +756,8 @@ $('#clear').onclick = () => {
   items.length=0; queue.length=0; $('#grid').innerHTML=''; document.body.classList.remove('has');
 };
 
-function setBusy(b,msg){ document.querySelectorAll('.bar .btn').forEach(x=>x.disabled=b); $('#prog').style.display=b?'block':'none'; setProg(0); if(msg) $('#stat2').textContent=msg; if(!b){ $('#stat2').textContent='اضغط على أي صورة لتعديل القص يدوياً'; updateStat(); } }
+let busy = false;
+function setBusy(b,msg){ busy = b; document.querySelectorAll('.bar .btn').forEach(x=>x.disabled=b); $('#prog').style.display=b?'block':'none'; setProg(0); if(msg) $('#stat2').textContent=msg; if(!b){ $('#stat2').textContent='اضغط على أي صورة لتعديل القص يدوياً'; updateStat(); } }
 function setProg(f){ $('#prog i').style.width=(f*100).toFixed(1)+'%'; }
 function updateStat(){
   const r=ready().length, tot=items.length, bad=items.filter(i=>i.status==='err').length, done=r+bad;
@@ -773,8 +822,8 @@ $('#edRot').onclick = () => { // switch landscape/portrait, recompute with AI th
   it.crop=keep.crop; it.orient=keep.orient; drawEd();
 };
 $('#edCancel').onclick = closeEd;
-$('#edSave').onclick = async () => { const it=ed.it; it.crop={...ed.crop}; it.orient=ed.orient; roundCrop(it); closeEd(); await makeThumb(it); };
-function closeEd(){ $('#ed').classList.remove('on'); ed=null; }
+$('#edSave').onclick = async () => { const it=ed.it; it.crop={...ed.crop}; it.orient=ed.orient; roundCrop(it); closeEd(); await makeThumb(it); prewarm(); };
+function closeEd(){ $('#ed').classList.remove('on'); ed=null; setTimeout(prewarm, 300); }
 </script>
 </body>
 </html>
