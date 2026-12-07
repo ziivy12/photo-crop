@@ -340,9 +340,37 @@ function addFiles(list){
 }
 
 // ---------- processing ----------
+const yieldNow = (() => { const ch = new MessageChannel(), q = []; ch.port1.onmessage = () => { const f = q.shift(); f && f(); };
+  return () => new Promise(r => { q.push(r); ch.port2.postMessage(0); }); })();
+// app: keep working with the app in the background — progress notification (foreground service) while busy
+let bgOn = false, bgLast = 0, bgKind = '';
+function bgSync(force){
+  if (!PT) return;
+  const work = running || busy || !!warmP;
+  if (work){
+    const now = Date.now();
+    if (!force && bgOn && now - bgLast < 800) return;
+    bgLast = now;
+    let title, text, d, t;
+    if (running){ const all = items.filter(i=>i.status!=='gone'); t = all.length; d = all.filter(i=>i.status==='ok'||i.status==='err').length;
+      title = 'جاري قص الصور'; text = `${d} من ${t}`; bgKind = 'crop'; }
+    else if (busy){ title = bgKind==='save' ? 'جاري الحفظ في الاستوديو' : 'تجهيز الصور للمشاركة'; text = $('#stat2').textContent; d = busyFrac; t = 1000; }
+    else { const r = ready(); t = r.length; d = r.filter(hasTmp).length; title = 'تجهيز الصور للمشاركة'; text = `${d} من ${t}`; }
+    bgOn = true; try{ PT.bgWork({on:true, title, text, done:d, total:t}).catch(()=>{}); }catch(e){}
+  } else if (bgOn){
+    bgOn = false;
+    let doneText = '';
+    if (document.hidden){
+      if (bgKind==='crop') doneText = `تم قص ${ready().length} صورة — جاهزة للطباعة`;
+      else if (bgKind==='save') doneText = `تم حفظ الصور في الاستوديو — ألبوم Crop3x2`;
+    }
+    bgKind = '';
+    try{ PT.bgWork({on:false, doneText}).catch(()=>{}); }catch(e){}
+  }
+}
 async function pump(){
-  if (running || (!aiReady && !aiFailed)) return;
-  running = true; stayAwake(true);
+  if (running || (!aiReady && !aiFailed) || !queue.some(q => q.status!=='gone')) return;
+  running = true; stayAwake(true); bgSync(true);   // start the background service now, while the app is on screen
   while (queue.length){
     const it = queue.shift();
     if (it.status === 'gone'){ ahead.delete(it); continue; }
@@ -350,9 +378,9 @@ async function pump(){
     catch(e){ console.error(it.file.name, e); it.status='err'; it.el.classList.add('err');
       it.el.querySelector('.ph').textContent = 'تعذّر فتح الصورة (صيغة غير مدعومة في هذا المتصفح؟)'; }
     updateStat();
-    await new Promise(r=>setTimeout(r,0));
+    await yieldNow();
   }
-  running = false; stayAwake(busy); updateStat(); prewarm();
+  running = false; stayAwake(busy); prewarm(); updateStat();
 }
 
 async function getBlob(file){
@@ -626,7 +654,7 @@ function prewarm(){
         await nativeExport(todo, 'cache', null, {noFallback:true, minFree:1.5e9, group:8});
       }
     }catch(e){ /* no space for background copies: they'll be made when sharing */ }
-    finally{ warmP = null; }
+    finally{ warmP = null; bgSync(true); }
   })();
 }
 async function stopWarm(){ warmStop = true; if (warmP) await warmP; }
@@ -643,6 +671,7 @@ async function nativeShare(list){
     if (v==='save') return nativeSave(list);
     if (v!=='share') return;
   }
+  bgKind = 'share';
   setBusy(true, 'تجهيز الصور للمشاركة…');
   await stopWarm();
   let pos = 0;
@@ -669,6 +698,7 @@ async function nativeShare(list){
 }
 async function nativeSave(list){
   if (busy) return toast('انتظر حتى تنتهي العملية الحالية');
+  bgKind = 'save';
   setBusy(true, 'جاري الحفظ في الاستوديو…');
   await stopWarm();
   let ok = 0;
@@ -794,9 +824,9 @@ $('#clear').onclick = () => {
   items.length=0; queue.length=0; $('#grid').innerHTML=''; document.body.classList.remove('has');
 };
 
-let busy = false;
-function setBusy(b,msg){ busy = b; if (PT) stayAwake(b || running); document.querySelectorAll('.bar .btn').forEach(x=>x.disabled=b); $('#prog').style.display=b?'block':'none'; setProg(0); if(msg) $('#stat2').textContent=msg; if(!b){ $('#stat2').textContent='اضغط على أي صورة لتعديل القص يدوياً'; updateStat(); } }
-function setProg(f){ $('#prog i').style.width=(f*100).toFixed(1)+'%'; }
+let busy = false, busyFrac = 0;
+function setBusy(b,msg){ busy = b; busyFrac = 0; if (PT) stayAwake(b || running); document.querySelectorAll('.bar .btn').forEach(x=>x.disabled=b); $('#prog').style.display=b?'block':'none'; setProg(0); if(msg) $('#stat2').textContent=msg; if(!b){ $('#stat2').textContent='اضغط على أي صورة لتعديل القص يدوياً'; updateStat(); } }
+function setProg(f){ $('#prog i').style.width=(f*100).toFixed(1)+'%'; busyFrac = Math.round(f*1000); if (busy) bgSync(); }
 function updateStat(){
   const r=ready().length, tot=items.length, bad=items.filter(i=>i.status==='err').length, done=r+bad;
   const pct = tot ? Math.round(done/tot*100) : 0;
@@ -806,6 +836,7 @@ function updateStat(){
   if (loading && tot) { $('#stat').textContent = 'جاري تجهيز الذكاء الاصطناعي…'; return; }
   $('#stat').textContent = done<tot ? `جاري القص… ${done} من ${tot}` : `${r} صورة جاهزة للطباعة` + (bad?` · ${bad} تعذّرت`:'');
   $('#shareLbl').textContent = 'مشاركة الكل';
+  bgSync();
 }
 
 // ---------- manual editor ----------
