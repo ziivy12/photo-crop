@@ -272,8 +272,8 @@ async function nativePick(){
   try{
     const {images} = await (v==='folder' ? PT.pickFolder() : PT.pickImages());
     if (!images || !images.length){ if (v==='folder') toast('ما فيه صور في هذا المجلد'); return; }
-    addFiles(toFiles(images));
-    toast(`تمت إضافة ${images.length} صورة`);
+    const k = addFiles(toFiles(images));
+    if (k) toast(`تمت إضافة ${k} صورة` + (k < images.length ? ` (${images.length-k} موجودة من قبل)` : ''));
   }catch(e){ console.error(e); toast('تعذّر فتح الصور: '+(e.message||e)); }
 }
 document.addEventListener('click', e => {
@@ -285,8 +285,8 @@ async function importShared(){
   try{
     const {images} = await PT.getSharedImages();
     if (!images || !images.length) return;
-    addFiles(toFiles(images));
-    toast(`تم استلام ${images.length} صورة`);
+    const k = addFiles(toFiles(images));
+    if (k) toast(`تم استلام ${k} صورة` + (k < images.length ? ` (${images.length-k} موجودة من قبل)` : ''));
   }catch(e){ console.error('shared', e); }
 }
 // keep the screen on while cropping (a sleeping screen pauses the page)
@@ -318,8 +318,10 @@ drop.addEventListener('drop', e => addFiles(e.dataTransfer.files));
 if ($('#file').files.length) { addFiles($('#file').files); $('#file').value=''; }   // picked before the page finished loading
 
 function addFiles(list){
-  const files = [...list].filter(f => (f.type||'').startsWith('image/') || /\.(jpe?g|png|webp|heic|heif|bmp|gif)$/i.test(f.name||''));
-  if (!files.length) return;
+  const have = new Set(items.filter(i => i.status!=='gone' && i.file.uri).map(i => i.file.uri));
+  const files = [...list].filter(f => ((f.type||'').startsWith('image/') || /\.(jpe?g|png|webp|heic|heif|bmp|gif)$/i.test(f.name||''))
+    && !(f.uri && (have.has(f.uri) || !have.add(f.uri))));
+  if (!files.length){ if (list.length) toast('الصور موجودة من قبل'); return 0; }
   document.body.classList.add('has');
   const frag = document.createDocumentFragment();
   for (const file of files){
@@ -334,6 +336,7 @@ function addFiles(list){
   }
   $('#grid').appendChild(frag);
   updateStat(); pump();
+  return files.length;
 }
 
 // ---------- processing ----------
@@ -342,14 +345,14 @@ async function pump(){
   running = true; stayAwake(true);
   while (queue.length){
     const it = queue.shift();
-    if (it.status === 'gone') continue;
+    if (it.status === 'gone'){ ahead.delete(it); continue; }
     try { await analyze(it); it.status='ok'; }
     catch(e){ console.error(it.file.name, e); it.status='err'; it.el.classList.add('err');
       it.el.querySelector('.ph').textContent = 'تعذّر فتح الصورة (صيغة غير مدعومة في هذا المتصفح؟)'; }
     updateStat();
     await new Promise(r=>setTimeout(r,0));
   }
-  running = false; stayAwake(false); updateStat(); prewarm();
+  running = false; stayAwake(busy); updateStat(); prewarm();
 }
 
 async function getBlob(file){
@@ -367,15 +370,48 @@ async function decode(file){
   }
 }
 
+// app: Android hands over a small upright copy (≤1280 px) instead of the page decoding the full photo —
+// much faster, little memory for 50–200 MP photos, and it opens HEIC. The next photos are decoded ahead
+// on other cores while the AI works on the current one.
+async function loadSmall(it){
+  if (PT && it.file.uri){
+    try{
+      const r = await PT.decodeSmall({uri:it.file.uri, max:ANALYZE_MAX})
+        .catch(() => new Promise(ok => setTimeout(ok, 300)).then(() => PT.decodeSmall({uri:it.file.uri, max:ANALYZE_MAX})));  // once more (codec start-up)
+      const bin = atob(r.data), u8 = new Uint8Array(bin.length);
+      for (let i=0;i<bin.length;i++) u8[i] = bin.charCodeAt(i);
+      const bmp = await createImageBitmap(new Blob([u8], {type:'image/jpeg'}));
+      return {bmp, W:r.W, H:r.H};
+    }catch(e){ console.warn('small decode fallback', it.file.name, e.message||e); }
+  }
+  const bmp = await decode(it.file);
+  return {bmp, W:bmp.width, H:bmp.height};
+}
+const ahead = new Map();
+function readAhead(){
+  if (!PT) return;
+  let n = 0;
+  for (const q of queue){ if (n >= 3) break; if (q.status==='gone') continue; n++;
+    if (!ahead.has(q)) ahead.set(q, loadSmall(q).catch(e => ({err:e}))); }
+}
+async function takeSmall(it){
+  const p = ahead.get(it); ahead.delete(it);
+  const r = p ? await p : await loadSmall(it);
+  if (r.err) throw r.err;
+  return r;
+}
+
 const BENCH = /bench/.test(location.search), T = {};
 const tm = (k,t0) => { if (BENCH) T[k]=(T[k]||0)+performance.now()-t0; };
 async function analyze(it){
   let t0=performance.now();
-  const bmp = await decode(it.file); tm('decode',t0); t0=performance.now();
-  it.W = bmp.width; it.H = bmp.height;
-  const s = Math.min(1, ANALYZE_MAX / Math.max(it.W, it.H));
+  readAhead();
+  const {bmp, W, H} = await takeSmall(it); tm('decode',t0); t0=performance.now();
+  it.W = W; it.H = H;
+  const s0 = Math.min(1, ANALYZE_MAX / Math.max(bmp.width, bmp.height));
   const cv = document.createElement('canvas');
-  cv.width = Math.round(it.W*s); cv.height = Math.round(it.H*s);
+  cv.width = Math.round(bmp.width*s0); cv.height = Math.round(bmp.height*s0);
+  const s = cv.width / it.W;                        // analysis picture → full photo scale
   cv.getContext('2d').drawImage(bmp, 0, 0, cv.width, cv.height);
   bmp.close && bmp.close(); tm('resize',t0); t0=performance.now();
 
@@ -509,7 +545,7 @@ async function makeThumb(it, src){
   const t = document.createElement('canvas'); t.width=Math.round(c.w*k); t.height=Math.round(c.h*k);
   const ctx=t.getContext('2d');
   if (it.cv){ const s=it.cv.width/it.W; ctx.drawImage(it.cv, c.x*s,c.y*s,c.w*s,c.h*s, 0,0,t.width,t.height); }
-  else { const b = src || await decode(it.file); ctx.drawImage(b, c.x,c.y,c.w,c.h, 0,0,t.width,t.height); if(!src) b.close&&b.close(); }
+  else { const b = src || (await loadSmall(it)).bmp, s = b.width/it.W; ctx.drawImage(b, c.x*s,c.y*s,c.w*s,c.h*s, 0,0,t.width,t.height); if(!src) b.close&&b.close(); }
   const blob = await new Promise(r=>t.toBlob(r,'image/jpeg',0.75));
   if (it.thumb) URL.revokeObjectURL(it.thumb);
   it.thumb = URL.createObjectURL(blob);
@@ -598,6 +634,7 @@ async function stopWarm(){ warmStop = true; if (warmP) await warmP; }
 // Android carries one share in a ~1 MB system message: about 2500 photos at most, so big sets go in groups of 1000
 let SHARE_CHUNK = 1000;
 async function nativeShare(list){
+  if (busy) return toast('انتظر حتى تنتهي العملية الحالية');
   let n = Math.ceil(list.length/SHARE_CHUNK);
   if (n > 1){
     const v = await sheet(`مشاركة ${list.length} صورة`, [
@@ -631,6 +668,7 @@ async function nativeShare(list){
   finally{ setBusy(false); }
 }
 async function nativeSave(list){
+  if (busy) return toast('انتظر حتى تنتهي العملية الحالية');
   setBusy(true, 'جاري الحفظ في الاستوديو…');
   await stopWarm();
   let ok = 0;
@@ -751,13 +789,13 @@ $('#zipAll').onclick = async () => {
 $('#clear').onclick = () => {
   if (!confirm('مسح كل الصور من الصفحة؟')) return;
   for (const it of items){ it.status='gone'; if(it.thumb) URL.revokeObjectURL(it.thumb); if(it.prev) URL.revokeObjectURL(it.prev); }
-  prevLRU.length=0;
+  prevLRU.length=0; ahead.clear();
   if (PT) PT.clearTemp().catch(()=>{});
   items.length=0; queue.length=0; $('#grid').innerHTML=''; document.body.classList.remove('has');
 };
 
 let busy = false;
-function setBusy(b,msg){ busy = b; document.querySelectorAll('.bar .btn').forEach(x=>x.disabled=b); $('#prog').style.display=b?'block':'none'; setProg(0); if(msg) $('#stat2').textContent=msg; if(!b){ $('#stat2').textContent='اضغط على أي صورة لتعديل القص يدوياً'; updateStat(); } }
+function setBusy(b,msg){ busy = b; if (PT) stayAwake(b || running); document.querySelectorAll('.bar .btn').forEach(x=>x.disabled=b); $('#prog').style.display=b?'block':'none'; setProg(0); if(msg) $('#stat2').textContent=msg; if(!b){ $('#stat2').textContent='اضغط على أي صورة لتعديل القص يدوياً'; updateStat(); } }
 function setProg(f){ $('#prog i').style.width=(f*100).toFixed(1)+'%'; }
 function updateStat(){
   const r=ready().length, tot=items.length, bad=items.filter(i=>i.status==='err').length, done=r+bad;
@@ -793,7 +831,7 @@ async function openEditor(it){
   img.style.aspectRatio = it.W+'/'+it.H; img.style.width = Math.min(innerWidth*0.92, innerHeight*0.62*it.W/it.H)+'px';
   img.removeAttribute('src');
   $('#ed').classList.add('on');
-  if (!it.prev){ const b = await decode(it.file); await makePreview(it, b); b.close&&b.close(); }
+  if (!it.prev){ const {bmp:b} = await loadSmall(it); await makePreview(it, b); b.close&&b.close(); }
   if (!ed || ed.it!==it) return;
   img.onload = () => { if (ed && ed.it===it){ box.style.visibility=''; drawEd(); } };
   img.src = it.prev;
