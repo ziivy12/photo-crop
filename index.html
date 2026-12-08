@@ -456,6 +456,7 @@ async function analyze(it){
   if (!it.faces.length && !it.persons.length) it.smart = await smartFocus(cv, s); tm('smart',t0); t0=performance.now();
   it.cv = cv; // kept only until thumb is made
   autoCrop(it);
+  if (it.skip){ it.keep = {crop:{...it.crop}, orient:it.orient}; it.crop = {x:0, y:0, w:it.W, h:it.H}; }   // «تجاهل» pressed early
   await makeThumb(it);
   await makePreview(it, cv);
   it.cv = null; tm('thumbs',t0);
@@ -592,13 +593,17 @@ async function makeThumb(it, src){
 // ---------- export ----------
 function outName(it){ return it.file.name.replace(/\.[^.]+$/,'') + (it.skip ? '_full.jpg' : '_3x2.jpg'); }
 // «تجاهل»: keep this photo whole (no crop) — it is still shared/saved with the others, at full quality
+function skipLabel(it){
+  it.el.classList.toggle('skipped', !!it.skip);
+  it.el.querySelector('.skip').textContent = it.skip ? '✓ متجاهلة — إرجاع القص' : 'تجاهل';
+}
 async function toggleSkip(it){
-  if (it.status!=='ok' || busy) return;
+  if (busy || it.status==='err' || it.status==='gone') return;
+  if (it.status!=='ok'){ it.skip = !it.skip; skipLabel(it); return; }   // not cropped yet: applied when it's done
   it.skip = !it.skip;
   if (it.skip){ it.keep = {crop:{...it.crop}, orient:it.orient}; it.crop = {x:0, y:0, w:it.W, h:it.H}; }
   else if (it.keep){ it.crop = it.keep.crop; it.orient = it.keep.orient; }
-  it.el.classList.toggle('skipped', !!it.skip);
-  it.el.querySelector('.skip').textContent = it.skip ? '✓ متجاهلة — إرجاع القص' : 'تجاهل';
+  skipLabel(it);
   await makeThumb(it);
   prewarm();
 }
@@ -616,13 +621,13 @@ async function renderFull(it){
 const ready = () => items.filter(i=>i.status==='ok');
 
 function blobToB64(b){ return new Promise((ok,no)=>{ const r=new FileReader(); r.onload=()=>ok(String(r.result).split(',')[1]); r.onerror=()=>no(r.error); r.readAsDataURL(b); }); }
-const cropKey = it => [it.crop.x,it.crop.y,it.crop.w,it.crop.h].join(',');
+const cropKey = it => [it.crop.x,it.crop.y,it.crop.w,it.crop.h,it.skip?1:0].join(',');
 const hasTmp = it => !!(it.tmp && it.tmpKey === cropKey(it));
 async function nativeTemp(it){        // in-page export (fallback): write once per crop, reuse for later shares
   if (hasTmp(it)) return it.tmp;
-  const f = await renderFull(it);
+  const key = cropKey(it), f = await renderFull(it);
   const {path} = await PT.writeTemp({name:f.name, data:await blobToB64(f)});
-  it.tmp = path; it.tmpKey = cropKey(it); return path;
+  it.tmp = path; it.tmpKey = key; return path;
 }
 // fast export in the app: Android crops straight from the original file on several cores (no re-decode in the
 // page, no 5 MB text per photo over the bridge). Photos it can't do are redone here the old way.
@@ -641,6 +646,7 @@ async function nativeExport(list, dest, onProg, opts={}){
   for (let g=0; g<list.length; g+=GROUP){
     if (opts.stop && opts.stop()) break;
     const part = list.slice(g, g+GROUP), tag = Math.random().toString(36).slice(2);
+    const keys = part.map(cropKey);          // the crop each copy is made with (it may change meanwhile)
     progTags[tag] = d => onProg && onProg(base + d);
     let res;
     try { res = (await PT.cropBatch({jobs:part.map(it=>nativeJob(it, dest)), dest, tag, minFree:opts.minFree || 150e6})).results; }
@@ -648,7 +654,7 @@ async function nativeExport(list, dest, onProg, opts={}){
     finally { delete progTags[tag]; }
     for (let i=0;i<part.length;i++){
       const it = part[i], r = res[i] || {ok:false};
-      if (r.ok){ if (dest==='cache'){ it.tmp = r.path; it.tmpKey = cropKey(it); } out.push(true); continue; }
+      if (r.ok){ if (dest==='cache'){ it.tmp = r.path; it.tmpKey = keys[i]; } out.push(true); continue; }
       if (r.error === 'nospace') { const e = new Error('nospace'); e.nospace = true; throw e; }
       if (opts.noFallback){ it.warmFail = cropKey(it); out.push(false); continue; }
       console.warn('native export fallback', it.file.name, r.error);
