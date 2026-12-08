@@ -102,6 +102,12 @@
   .it .acts button{flex:1;display:flex;align-items:center;justify-content:center;gap:5px;font-size:13px;font-weight:600;padding:9px 4px;border:0;border-radius:11px;background:var(--card2);cursor:pointer}
   .it .acts button.sh{background:rgba(52,211,153,.14);color:#7ff0c4}
   .it .acts button:active{transform:scale(.96)}
+  .it .skip{margin:0 8px 8px;padding:8px 4px;border:1px dashed rgba(255,255,255,.16);border-radius:11px;background:transparent;color:var(--dim);font-size:12.5px;font-weight:600;cursor:pointer;display:flex;align-items:center;justify-content:center;gap:5px}
+  .it .skip:active{transform:scale(.97)}
+  .it.skipped{border-color:rgba(251,191,36,.45)}
+  .it.skipped .skip{border-style:solid;border-color:rgba(251,191,36,.5);background:rgba(251,191,36,.1);color:#fcd34d}
+  .it.skipped .edit-hint{display:none}
+  .badge.full{background:rgba(251,191,36,.85);color:#1c1402;border-color:transparent}
   .it.err .ph{color:var(--err);font-size:12.5px;padding:14px;text-align:center;line-height:1.6;background:#1a1416}
 
   /* bottom action bar */
@@ -327,11 +333,12 @@ function addFiles(list){
   for (const file of files){
     const it = {id: items.length, file, status:'wait'};
     it.el = document.createElement('div'); it.el.className='it';
-    it.el.innerHTML = `<div class="ph"><span class="wait"></span></div><div class="meta"></div><div class="acts"><button class="sh"><svg width="15" height="15"><use href="#i-share"/></svg>مشاركة</button><button class="dl"><svg width="15" height="15"><use href="#i-down"/></svg>${NATIVE?'حفظ':'تحميل'}</button></div>`;
+    it.el.innerHTML = `<div class="ph"><span class="wait"></span></div><div class="meta"></div><div class="acts"><button class="sh"><svg width="15" height="15"><use href="#i-share"/></svg>مشاركة</button><button class="dl"><svg width="15" height="15"><use href="#i-down"/></svg>${NATIVE?'حفظ':'تحميل'}</button></div><button class="skip">تجاهل</button>`;
     it.el.querySelector('.meta').textContent = file.name;
     it.el.querySelector('.ph').onclick = () => openEditor(it);
     it.el.querySelector('.sh').onclick = () => shareItems([it]);
     it.el.querySelector('.dl').onclick = () => downloadItem(it);
+    it.el.querySelector('.skip').onclick = () => toggleSkip(it);
     items.push(it); queue.push(it); frag.appendChild(it.el);
   }
   $('#grid').appendChild(frag);
@@ -579,11 +586,23 @@ async function makeThumb(it, src){
   it.thumb = URL.createObjectURL(blob);
   const ph = it.el.querySelector('.ph');
   const nf=(it.faces||[]).length, np=(it.persons||[]).length;
-  ph.innerHTML = `<img src="${it.thumb}" alt="" loading="lazy" decoding="async"><div class="badges"><span class="badge">${it.orient==='L'?'أفقي':'عمودي'}</span>${nf?`<span class="badge">${nf} ${nf>2&&nf<11?'وجوه':'وجه'}</span>`:(np?`<span class="badge">${np} شخص</span>`:'')}</div><span class="edit-hint"><svg width="14" height="14"><use href="#i-edit"/></svg></span>`;
+  ph.innerHTML = `<img src="${it.thumb}" alt="" loading="lazy" decoding="async"><div class="badges">${it.skip?'<span class="badge full">بدون قص</span>':`<span class="badge">${it.orient==='L'?'أفقي':'عمودي'}</span>`}${nf?`<span class="badge">${nf} ${nf>2&&nf<11?'وجوه':'وجه'}</span>`:(np?`<span class="badge">${np} شخص</span>`:'')}</div><span class="edit-hint"><svg width="14" height="14"><use href="#i-edit"/></svg></span>`;
 }
 
 // ---------- export ----------
-function outName(it){ return it.file.name.replace(/\.[^.]+$/,'') + '_3x2.jpg'; }
+function outName(it){ return it.file.name.replace(/\.[^.]+$/,'') + (it.skip ? '_full.jpg' : '_3x2.jpg'); }
+// «تجاهل»: keep this photo whole (no crop) — it is still shared/saved with the others, at full quality
+async function toggleSkip(it){
+  if (it.status!=='ok' || busy) return;
+  it.skip = !it.skip;
+  if (it.skip){ it.keep = {crop:{...it.crop}, orient:it.orient}; it.crop = {x:0, y:0, w:it.W, h:it.H}; }
+  else if (it.keep){ it.crop = it.keep.crop; it.orient = it.keep.orient; }
+  it.el.classList.toggle('skipped', !!it.skip);
+  it.el.querySelector('.skip').textContent = it.skip ? '✓ متجاهلة — إرجاع القص' : 'تجاهل';
+  await makeThumb(it);
+  prewarm();
+}
+const isJpeg = it => /jpe?g/i.test(it.file.type||'') || /\.jpe?g$/i.test(it.file.name||'');
 async function renderFull(it){
   const bmp = await decode(it.file), c = it.crop;
   let k = Math.min(1, Math.sqrt(MAX_OUT_PIXELS/(c.w*c.h)));
@@ -612,6 +631,7 @@ let progHooked = false;
 function nativeJob(it, dest){
   const c = it.crop, j = {name:outName(it), uri:it.file.uri || '', x:c.x, y:c.y, w:c.w, h:c.h, W:it.W, H:it.H};
   if (dest==='gallery' && hasTmp(it)) j.src = it.tmp;            // already prepared for sharing: just copy it
+  else if (it.skip && isJpeg(it)) j.copy = true;                   // «تجاهل»: the original file as it is
   return j;
 }
 async function nativeExport(list, dest, onProg, opts={}){
@@ -855,6 +875,7 @@ async function makePreview(it, src){
 }
 async function openEditor(it){
   if (it.status!=='ok') return;
+  if (it.skip) return toast('الصورة متجاهلة وبتنطبع كاملة — اضغط «إرجاع القص» للتعديل');
   const img = $('#edimg'), box = $('#edbox');
   ed = {it, crop:{...it.crop}, orient:it.orient};
   // open right away; show the frame as soon as the (small) preview is on screen
