@@ -328,19 +328,35 @@ const gallery = (() => {
   const thumbs = new Map(), T_MAX = 1500;
   const esc = t => String(t).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
   const setBg = (node, id) => { const t = thumbs.get(id); if (t) node.style.backgroundImage = `url(data:image/jpeg;base64,${t})`; };
-  function queue(id, node){ want.push([id, node]); if (!timer) timer = setTimeout(flush, 30); }
+  // one request at a time, newest first; cells scrolled far away are skipped (re-queued if they come back)
+  let inflight = 0;   // requests in flight (up to 3, the native side has 2–4 thumbnail threads)
+  function queue(id, node){ want.push([id, node]); if (!timer && inflight < 3) timer = setTimeout(flush, 30); }
+  function near(node){
+    const r = node.getBoundingClientRect(), h = innerHeight;
+    return node.isConnected && r.bottom > -900 && r.top < h + 900;
+  }
   async function flush(){
-    timer = 0;
-    const batch = want.splice(0, 40); if (!batch.length) return;
-    const need = [...new Set(batch.map(b => b[0]).filter(id => !thumbs.has(id)))];
+    timer = 0; if (inflight >= 3 || !el) return;
+    // drop finished / far-away cells, then take what is on screen first, then the cells just around it
+    const h = innerHeight, live = [];
+    for (const w of want){
+      if (thumbs.has(w[0])){ setBg(w[1], w[0]); continue; }
+      if (near(w[1])) live.push(w); else if (w[1].isConnected) io.observe(w[1]);
+    }
+    const onScreen = w => { const r = w[1].getBoundingClientRect(); return r.bottom > 0 && r.top < h; };
+    live.reverse(); live.sort((x, y) => onScreen(y) - onScreen(x));
+    const batch = live.splice(0, 6); want = live.reverse();
+    if (!batch.length){ if (want.length) timer = setTimeout(flush, 0); return; }
+    inflight++;
+    if (want.length) timer = setTimeout(flush, 0);   // start the second request right away
     try{
-      if (need.length){
-        const {thumbs:t} = await PT.galleryThumbs({ids:need, size:360});
-        for (const k in t){ thumbs.set(+k, t[k]); if (thumbs.size > T_MAX) thumbs.delete(thumbs.keys().next().value); }
-      }
+      const {thumbs:t} = await PT.galleryThumbs({ids:[...new Set(batch.map(b => b[0]))], size:360});
+      for (const k in t){ thumbs.set(+k, t[k]); if (thumbs.size > T_MAX) thumbs.delete(thumbs.keys().next().value); }
     }catch(e){ console.error('thumbs', e); }
-    for (const [id, node] of batch) if (el && node.isConnected) setBg(node, id);
-    if (want.length) timer = setTimeout(flush, 0);
+    inflight--;
+    if (!el) return;
+    for (const [id, node] of batch) if (node.isConnected) setBg(node, id);
+    if (want.length && !timer) timer = setTimeout(flush, 0);
   }
   function observe(node, id){
     if (thumbs.has(id)) return setBg(node, id);
@@ -427,7 +443,7 @@ const gallery = (() => {
     if (k) toast(`تمت إضافة ${k} صورة` + (k < images.length ? ` (${images.length-k} موجودة من قبل)` : ''));
   }
   function back(){ if (view === 'photos') showAlbums(); else close(); }
-  function close(){ if (!el) return; io.disconnect(); want = []; el.remove(); el = null; cur = null; sel = new Map(); }
+  function close(){ if (!el) return; io.disconnect(); want = []; clearTimeout(timer); timer = 0; el.remove(); el = null; cur = null; sel = new Map(); thumbs.clear(); albums = null; }   // free memory before cropping
   return {
     open(st){ state = st; albums = null; sel = new Map(); if (el) close(); shell(); foot(); showAlbums(); },
     get isOpen(){ return !!el; }, back
